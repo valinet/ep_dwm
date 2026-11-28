@@ -7,6 +7,9 @@ SERVICE_STATUS_HANDLE ep_dwm_g_StatusHandle = NULL;
 HANDLE                ep_dwm_g_Service = INVALID_HANDLE_VALUE;
 HANDLE                ep_dwm_g_ServiceStopEvent = INVALID_HANDLE_VALUE;
 HANDLE                ep_dwm_g_ServiceSessionChangeEvent = INVALID_HANDLE_VALUE;
+BOOL                  ep_dwm_g_bCustomRadius = FALSE;
+int                   ep_dwm_g_WindowRadius = -1;
+int                   ep_dwm_g_SmallRadius = -1;
 #define				  EP_DWM_NUM_EVENTS 2
 #define               EP_DWM_SETUP_TIME 2000
 #define               EP_DWM_GRACE_TIME 5000
@@ -15,6 +18,9 @@ HANDLE                ep_dwm_g_ServiceSessionChangeEvent = INVALID_HANDLE_VALUE;
 #define               EP_DWM_REASON_NONE 0
 #define               EP_DWM_REASON_TERMINATION_BYUSER 1
 #define               EP_DWM_REASON_EARLIER_ERROR 2
+#define               EP_DWM_MAX_RADIUS 64
+#define               EP_DWM_MAX_RADIUS_SITES 8
+#define               EP_DWM_MAX_CHAIN_DEPTH 8
 
 #define STRINGER_INTERNAL(x) #x
 #define STRINGER(x) STRINGER_INTERNAL(x)
@@ -245,6 +251,120 @@ __forceinline DWORD ARM64_MakeB(int imm26)
 }
 #endif
 
+#if defined(_M_X64)
+static BOOL ep_dwm_DoesFunctionCall(PBYTE pc, PBYTE pfnCallee)
+{
+	DWORD64 imageBase = 0;
+	PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)pc, &imageBase, NULL);
+	for (unsigned int depth = 0; rf; ++depth)
+	{
+		PBYTE unwindInfo = (PBYTE)imageBase + rf->UnwindData;
+		if (!((unwindInfo[0] >> 3) & UNW_FLAG_CHAININFO))
+			break;
+		if (depth == EP_DWM_MAX_CHAIN_DEPTH)
+			return FALSE;
+		rf = (PRUNTIME_FUNCTION)(unwindInfo + 4 + ((unwindInfo[2] + 1) & ~1) * sizeof(USHORT));
+	}
+	if (!rf)
+		return FALSE;
+
+	PBYTE begin = (PBYTE)imageBase + rf->BeginAddress;
+	PBYTE end = (PBYTE)imageBase + rf->EndAddress;
+	for (PBYTE p = begin; p + 5 <= end; ++p)
+	{
+		if (*p == 0xE8 && p + 5 + *(INT32*)(p + 1) == pfnCallee)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+// float CTopLevelWindow::GetRadiusFromCornerStyle()
+//
+// Loads 8.0 for the round styles (2 and 4) and 4.0 for the small round style (3)
+// 
+// 22H2 inlines it into CTopLevelWindow::UpdateWindowVisuals(), so every function that calls GetEffectiveCornerStyle() is checked
+// F3 0F 10 35 ?? ?? ?? ?? (movss xmm6, dword ptr [rip+disp32], any XMM register, optional REX prefix)
+//             ^^^^^^^^^^^
+// -> disp32 of the radius set by user
+static DWORD ep_dwm_DetermineRadiusPatchSites(PBYTE hModule, DWORD sizeImage, PBYTE beginText, DWORD virtualSizeText, DWORD sectionAlignment, PBYTE pfnGetEffectiveCornerStyle, HDPA dpaPatchSites)
+{
+	float radii[2] = { (float)ep_dwm_g_WindowRadius, (float)ep_dwm_g_SmallRadius };
+	PBYTE slot = beginText + ((virtualSizeText + 3) & ~3);
+	PBYTE endText = beginText + ((virtualSizeText + sectionAlignment - 1) & ~(sectionAlignment - 1));
+	if (slot + sizeof(radii) > endText || *(UINT64*)slot)
+	{
+		OutputDebugStringW(L"ep_dwm: No unused space at the end of .text (line " _T(STRINGER(__LINE__)) L")!\n");
+		return __LINE__;
+	}
+
+	PatchSite* sites[EP_DWM_MAX_RADIUS_SITES] = { 0 };
+	unsigned int numSites = 0;
+	BOOL bOk = TRUE;
+
+	PatchSite* slotSite = calloc(1, sizeof(PatchSite));
+	if (!slotSite)
+	{
+		OutputDebugStringW(L"ep_dwm: Failed (calloc) (line " _T(STRINGER(__LINE__)) L")!\n");
+		return __LINE__;
+	}
+	slotSite->offset = slot - hModule;
+	slotSite->codeLength = sizeof(radii);
+	memcpy(slotSite->newCode, radii, slotSite->codeLength);
+	memcpy(slotSite->oldCode, slot, slotSite->codeLength);
+	sites[numSites++] = slotSite;
+
+	for (PBYTE p = beginText; p + 9 <= beginText + virtualSizeText; ++p)
+	{
+		if (p[0] != 0xF3)
+			continue;
+		PBYTE op = p + 1;
+		if ((*op & 0xF0) == 0x40)
+			++op;
+		if (op[0] != 0x0F || op[1] != 0x10 || (op[2] & 0xC7) != 0x05)
+			continue;
+
+		PBYTE pDisp = op + 3;
+		PBYTE target = pDisp + 4 + *(INT32*)pDisp;
+		if (target < hModule || target + sizeof(float) > hModule + sizeImage)
+			continue;
+		UINT32 value = *(UINT32*)target;
+		int index = value == 0x41000000 /* 8.0 */ ? 0 : value == 0x40800000 /* 4.0 */ ? 1 : -1;
+		if (index < 0 || (index ? ep_dwm_g_SmallRadius : ep_dwm_g_WindowRadius) < 0)
+			continue;
+		if (!ep_dwm_DoesFunctionCall(p, pfnGetEffectiveCornerStyle))
+			continue;
+
+		PatchSite* site = numSites < EP_DWM_MAX_RADIUS_SITES ? calloc(1, sizeof(PatchSite)) : NULL;
+		if (!site)
+		{
+			bOk = FALSE;
+			break;
+		}
+		INT32 disp = (INT32)(slot + index * sizeof(float) - (pDisp + 4));
+		site->offset = pDisp - hModule;
+		site->codeLength = sizeof(disp);
+		memcpy(site->newCode, &disp, site->codeLength);
+		memcpy(site->oldCode, pDisp, site->codeLength);
+		sites[numSites++] = site;
+	}
+
+	if (!bOk || numSites == 1)
+	{
+		for (unsigned int i = 0; i < numSites; ++i)
+		{
+			free(sites[i]);
+		}
+		OutputDebugStringW(L"ep_dwm: Unable to identify the corner radius loads (line " _T(STRINGER(__LINE__)) L")!\n");
+		return __LINE__;
+	}
+	for (unsigned int i = 0; i < numSites; ++i)
+	{
+		DPA_AppendPtr(dpaPatchSites, sites[i]);
+	}
+	return 0;
+}
+#endif
+
 static DWORD ep_dwm_DeterminePatchAddresses(const WCHAR* pwszUDWMPath, HDPA dpaPatchSites)
 {
 	DWORD dwRes = 0;
@@ -258,6 +378,9 @@ static DWORD ep_dwm_DeterminePatchAddresses(const WCHAR* pwszUDWMPath, HDPA dpaP
 
 	PBYTE beginText = NULL;
 	DWORD sizeText = 0;
+	DWORD virtualSizeText = 0;
+	DWORD sizeImage = 0;
+	DWORD sectionAlignment = 0;
 
 	PIMAGE_DOS_HEADER dosHeader = (PIMAGE_DOS_HEADER)hModule;
 	if (dosHeader->e_magic == IMAGE_DOS_SIGNATURE)
@@ -265,6 +388,8 @@ static DWORD ep_dwm_DeterminePatchAddresses(const WCHAR* pwszUDWMPath, HDPA dpaP
 		PIMAGE_NT_HEADERS64 ntHeader = (PIMAGE_NT_HEADERS64)((u_char*)dosHeader + dosHeader->e_lfanew);
 		if (ntHeader->Signature == IMAGE_NT_SIGNATURE)
 		{
+			sizeImage = ntHeader->OptionalHeader.SizeOfImage;
+			sectionAlignment = ntHeader->OptionalHeader.SectionAlignment;
 			PIMAGE_SECTION_HEADER firstSection = IMAGE_FIRST_SECTION(ntHeader);
 			for (unsigned int i = 0; i < ntHeader->FileHeader.NumberOfSections; ++i)
 			{
@@ -273,6 +398,7 @@ static DWORD ep_dwm_DeterminePatchAddresses(const WCHAR* pwszUDWMPath, HDPA dpaP
 				{
 					beginText = (PBYTE)dosHeader + section->VirtualAddress;
 					sizeText = section->SizeOfRawData;
+					virtualSizeText = section->Misc.VirtualSize;
 					break;
 				}
 			}
@@ -313,7 +439,11 @@ static DWORD ep_dwm_DeterminePatchAddresses(const WCHAR* pwszUDWMPath, HDPA dpaP
 	}
 	if (match)
 		match += 5 + *(int*)(match + 1);
-	if (match)
+	if (match && ep_dwm_g_bCustomRadius)
+	{
+		dwRes = ep_dwm_DetermineRadiusPatchSites((PBYTE)hModule, sizeImage, beginText, virtualSizeText, sectionAlignment, match, dpaPatchSites);
+	}
+	else if (match)
 	{
 		PatchSite* site = calloc(1, sizeof(PatchSite));
 		if (site)
@@ -439,9 +569,10 @@ static DWORD ep_dwm_PatchProcess(const WCHAR* pwszUDWMPath, HANDLE hProcess, HDP
 		{
 			if (!_wcsicmp(me32.szExePath, pwszUDWMPath))
 			{
-				for (unsigned int j = 0; dwRes == 0 && j < DPA_GetPtrCount(dpaPatchSites); ++j)
+				unsigned int numSites = DPA_GetPtrCount(dpaPatchSites);
+				for (unsigned int j = 0; dwRes == 0 && j < numSites; ++j)
 				{
-					PatchSite* ps = DPA_FastGetPtr(dpaPatchSites, j);
+					PatchSite* ps = DPA_FastGetPtr(dpaPatchSites, bRestore ? numSites - 1 - j : j);
 
 					UINT_PTR pfn = me32.modBaseAddr + ps->offset;
 					DWORD dwOldProtect = 0;
@@ -850,6 +981,15 @@ BOOL WINAPI ep_dwm_StartService(LPWSTR wszServiceName, LPWSTR wszEventName)
 }
 
 #ifndef EP_DWM_NO_WINMAIN
+#if defined(_M_X64)
+static int ep_dwm_ParseRadius(LPCWSTR pwszValue)
+{
+	WCHAR* pwszEnd = NULL;
+	long value = wcstol(pwszValue, &pwszEnd, 10);
+	return pwszEnd != pwszValue && !*pwszEnd && value >= 0 && value <= EP_DWM_MAX_RADIUS ? (int)value : -1;
+}
+#endif
+
 int WINAPI wWinMain(
 	_In_ HINSTANCE hInstance,
 	_In_opt_ HINSTANCE hPrevInstance,
@@ -860,6 +1000,14 @@ int WINAPI wWinMain(
 	int argc = 0;
 	LPWSTR* wargv = CommandLineToArgvW(lpCmdLine, &argc);
 	ZeroMemory(lpCmdLine, sizeof(WCHAR) * wcslen(lpCmdLine));
+#if defined(_M_X64)
+	if (argc >= 4)
+	{
+		ep_dwm_g_bCustomRadius = TRUE;
+		ep_dwm_g_WindowRadius = ep_dwm_ParseRadius(wargv[2]);
+		ep_dwm_g_SmallRadius = ep_dwm_ParseRadius(wargv[3]);
+	}
+#endif
 	if (argc >= 2)
 	{
 		ep_dwm_StartService(wargv[0], wargv[1]);
